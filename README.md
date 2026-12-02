@@ -64,7 +64,7 @@ Usar *Idle time* = 0 para evitar la suspensión por inactividad. Esto no garanti
 ## Workflows
 
 - `moodle.yml` **solo valida sintaxis y ejecuta pruebas simuladas**. No recibe secretos, no consulta Moodle/Telegram, no escribe estado y no ejecuta el bot de producción. Puede correrse con el sitio activo.
-- `despertar.yml` solicita `/` y `/healthz` cada 30 minutos (minutos 7 y 37). Una alerta indica que hay que inspeccionar el estado; no arranca una segunda instancia ni elimina una pausa. GitHub puede retrasar u omitir ejecuciones programadas.
+- `despertar.yml` comprueba `/healthz` cada 5 minutos. Acepta un estado saludable `active` o `paused` y realiza hasta cinco intentos separados por 15 segundos. Si todos fallan, la ejecución de GitHub Actions queda en rojo. Para recibir avisos, activa las notificaciones de Actions para ejecuciones fallidas. GitHub puede retrasar u omitir ejecuciones programadas.
 
 ## Pruebas seguras
 
