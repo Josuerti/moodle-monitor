@@ -239,3 +239,34 @@ test('caída abrupta libera bloqueos y el proceso siguiente recupera estado y te
     assert(!second.output().includes(cfg.MOODLE_TOKEN));assert(!second.output().includes(cfg.TELEGRAM_BOT_TOKEN));
   } finally {first.child.kill('SIGKILL');second?.child.kill('SIGKILL');}
 });
+
+test('avisa al detectar la actividad y el material durante una revisión incompleta', async () => {
+  const h = harness({
+    state: {initialized: true, modules: {1: []}},
+    moodle: async fn => {
+      if (fn === 'core_calendar_get_action_events_by_timesort') {
+        return {events: [{id: 42, name: 'Actividad nueva', timesort: Math.floor(Date.now()/1000) + 7*86400}]};
+      }
+      if (fn === 'core_enrol_get_users_courses') {
+        assert(h.sent.some(text => text.includes('Nueva actividad')));
+        return [{id: 1, fullname: 'Curso de prueba'}];
+      }
+      if (fn === 'core_course_get_contents') {
+        return [{modules: [{id: 9, name: 'Material nuevo', modname: 'resource'}]}];
+      }
+      if (fn === 'message_popup_get_popup_notifications') {
+        assert(h.sent.some(text => text.includes('Material nuevo')));
+        throw new Error('Synthetic failure');
+      }
+    },
+  });
+
+  assert.equal(await h.monitor.review(), false);
+  assert.equal(h.monitor.state.lastCheck, 0);
+  const reloaded = new StateStore(h.cfg.stateFile, quiet);
+  assert(reloaded.value.events['42'].sent.includes('new'));
+  assert.deepEqual(reloaded.value.modules['1'], ['9']);
+  assert.equal(await h.monitor.review(), false);
+  assert.equal(h.sent.filter(text => text.includes('Nueva actividad')).length, 1);
+  assert.equal(h.sent.filter(text => text.includes('Material nuevo')).length, 1);
+});

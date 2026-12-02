@@ -381,8 +381,6 @@ class Monitor {
     const token=await this.getToken(signal);
     const info=await this.ws(token,'core_webservice_get_site_info',{},signal);
     const events=await this.events(token,signal);
-    const courses=await this.ws(token,'core_enrol_get_users_courses',{userid:info.userid},signal);
-    if (!Array.isArray(courses)) throw new Error('Cursos: respuesta inválida.');
     const notices=[], warnings=[]; const now=Date.now();
     for (const e of events) {
       const st=(draft.events[e.id] ||= {sent:[]}); st.ts=e.ts;
@@ -395,17 +393,32 @@ class Monitor {
       }
     }
     for (const [id,st] of Object.entries(draft.events)) if(st.ts && st.ts*1000<now-14*86400e3) delete draft.events[id];
+    let sentEarly = 0;
+    if (!first && notices.length) {
+      sentEarly += this.queueDetected(signal, state=>{ state.events=draft.events; }, notices.splice(0));
+    }
+    const courses=await this.ws(token,'core_enrol_get_users_courses',{userid:info.userid},signal);
+    if (!Array.isArray(courses)) throw new Error('Cursos: respuesta inválida.');
     for (const c of courses) {
       if(c.visible===0) continue;
-      try {
-        const mods=await this.modules(token,c.id,signal), known=draft.modules[c.id];
-        if(known) {
-          const set=new Set(known), nuevos=mods.filter(m=>!set.has(m.id));
-          if(nuevos.length) notices.push(`📂 <b>Nuevo en ${esc(c.fullname)}</b>\n`+nuevos.map(m=>
-            `• ${esc(TIPOS[m.mod]||m.mod)}: ${m.url?`<a href="${esc(m.url)}">${esc(short(m.name))}</a>`:esc(short(m.name))}`).join('\n'));
+      let mods;
+      try { mods=await this.modules(token,c.id,signal); }
+      catch(err) {
+        if(signal.aborted) throw err;
+        warnings.push('contenido de un curso'); this.logger.warn(this.errorText(err));
+        continue;
+      }
+      const known=draft.modules[c.id];
+      draft.modules[c.id]=mods.map(m=>m.id);
+      if(known) {
+        const set=new Set(known), nuevos=mods.filter(m=>!set.has(m.id));
+        if(nuevos.length) {
+          const message=`📂 <b>Nuevo en ${esc(c.fullname)}</b>\n`+nuevos.map(m=>
+            `• ${esc(TIPOS[m.mod]||m.mod)}: ${m.url?`<a href="${esc(m.url)}">${esc(short(m.name))}</a>`:esc(short(m.name))}`).join('\n');
+          if(first) notices.push(message);
+          else sentEarly += this.queueDetected(signal, state=>{ state.modules[c.id]=draft.modules[c.id]; }, [message]);
         }
-        draft.modules[c.id]=mods.map(m=>m.id);
-      } catch(err) { if(signal.aborted) throw err; warnings.push('contenido de un curso'); this.logger.warn(this.errorText(err)); }
+      }
     }
     let notificationsOk=true;
     try {
@@ -421,7 +434,7 @@ class Monitor {
       notices.unshift((first?`✅ <b>Monitor de Moodle activado</b> para ${esc(info.fullname)}\n\n`:'')+digest(events));
     }
     if(warnings.length) notices.push(`⚠️ Revisión parcial: no se pudo comprobar ${warnings.join(' y ')}. Volveré a intentarlo; los datos pueden estar incompletos.`);
-    return {draft,notices,complete:!warnings.length,components:{calendar:true,courses:true,materials:!warnings.includes('contenido de un curso'),notifications:notificationsOk},eventCount:events.length,courseCount:courses.length};
+    return {draft,notices,sentEarly,complete:!warnings.length,components:{calendar:true,courses:true,materials:!warnings.includes('contenido de un curso'),notifications:notificationsOk},eventCount:events.length,courseCount:courses.length};
   }
   async review() {
     if(this.reviewing || this.state.paused) return false;
@@ -436,7 +449,7 @@ class Monitor {
         if(result.complete) s.lastCheck=Date.now();
         for(const text of result.notices) s.outbox.push({id:crypto.randomUUID(),text,next:0});
       });
-      this.logger.log(`${result.complete?'OK':'PARCIAL'} ${new Date().toISOString()} — ${result.eventCount} eventos, ${result.courseCount} cursos, ${result.notices.length} avisos`);
+      this.logger.log(`${result.complete?'OK':'PARCIAL'} ${new Date().toISOString()} — ${result.eventCount} eventos, ${result.courseCount} cursos, ${result.sentEarly+result.notices.length} avisos`);
       return result.complete;
     } catch(err) {
       if(this.state.paused || epoch!==this.epoch || this.shutdown.signal.aborted) return false;
@@ -447,6 +460,21 @@ class Monitor {
       });
       return false;
     } finally { this.reviewing=false; }
+  }
+  queueDetected(signal, update, messages) {
+    if(signal.aborted || this.state.paused || this.shutdown.signal.aborted) throw new Error('Consulta cancelada.');
+    // Guardar el historial y los avisos juntos antes de iniciar el envío.
+    this.persist(state=>{
+      update(state);
+      for(const text of messages) state.outbox.push({id:crypto.randomUUID(),text,next:0});
+    });
+    void this.deliverWhenReady();
+    return messages.length;
+  }
+  async deliverWhenReady() {
+    if(this.state.paused || this.delivering || Date.now()<this.deliveryRetryAt) return;
+    try {await this.drainOutbox();this.deliveryRetryAt=0;}
+    catch(err) {this.deliveryRetryAt=Date.now()+60000;this.logger.error(this.errorText(err));}
   }
   async drainOutbox() {
     if(this.delivering) return this.delivering;
@@ -467,10 +495,7 @@ class Monitor {
     const now=Date.now();
     const due=this.forceCheck || (this.state.lastResult==='complete' ? now-this.state.lastCheck>=this.config.checkMin*60000 : now-this.state.lastAttempt>=this.config.retryMs);
     if(due || !this.state.lastAttempt) {this.forceCheck=false;await this.review();}
-    if(!this.state.paused && now>=this.deliveryRetryAt) {
-      try {await this.drainOutbox();this.deliveryRetryAt=0;}
-      catch(err) {this.deliveryRetryAt=Date.now()+60000;this.logger.error(this.errorText(err));}
-    }
+    await this.deliverWhenReady();
   }
   health() {
     const now=Date.now(), paused=this.state.paused;
