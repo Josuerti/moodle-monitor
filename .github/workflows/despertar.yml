@@ -3,13 +3,14 @@ name: Despertar y comprobar servidor
 on:
   schedule:
     - cron: "2-57/5 * * * *"
-  push:
-    paths:
-      - .github/workflows/despertar.yml
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: monitor-health-check
+  cancel-in-progress: false
 
 jobs:
   ping:
@@ -19,19 +20,29 @@ jobs:
       - name: Comprobar el estado del monitor
         shell: bash
         run: |
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
           for attempt in {1..5}; do
-            if status=$(curl --proto '=https' --fail --silent --show-error --max-time 12 \
-              https://moodlealberto.alwaysdata.net/healthz | \
-              jq -er 'select(.healthy == true and (.status == "active" or .status == "paused")) | .status'); then
-              echo "Monitor: $status"
-              exit 0
+            if http=$(curl --proto '=https' --silent --show-error --max-time 12 \
+              --output "$response" --write-out '%{http_code}' https://moodlealberto.alwaysdata.net/healthz); then
+              if [[ "$http" == 200 ]] && status=$(jq -er \
+                'select(.healthy == true and (.status == "active" or .status == "paused")) | .status' "$response" 2>/dev/null); then
+                echo "Monitor: $status"
+                exit 0
+              fi
+              echo "Intento $attempt/5: HTTP $http del monitor."
+              jq -cer '{
+                telegramOk: (.telegramOk | if type == "boolean" then . else null end),
+                stale: (.stale | if type == "boolean" then . else null end),
+                pendingMessages: (.pendingMessages | if type == "number" then . else null end)
+              }' "$response" 2>/dev/null || true
+            else
+              echo "Intento $attempt/5: no se pudo conectar con el monitor."
             fi
-
-            echo "Comprobación $attempt/5 sin respuesta saludable."
             if (( attempt < 5 )); then
               sleep 15
             fi
           done
 
-          echo "::error::El monitor de Moodle sigue sin responder como activo o pausado tras cinco comprobaciones. Revisa el sitio y los logs en alwaysdata."
+          echo "::error::El monitor sigue sin responder como activo o pausado tras cinco comprobaciones. Revisa la conectividad, la cola de Telegram y los logs en alwaysdata."
           exit 1
