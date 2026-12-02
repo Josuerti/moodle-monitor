@@ -2,7 +2,10 @@ name: Despertar y comprobar servidor
 
 on:
   schedule:
-    - cron: "7,37 * * * *"
+    - cron: "2-57/5 * * * *"
+  push:
+    paths:
+      - .github/workflows/despertar.yml
   workflow_dispatch:
 
 permissions:
@@ -13,7 +16,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Despertar sitio y comprobar estado real
+      - name: Comprobar el estado del monitor
+        shell: bash
         run: |
-          curl -fsS --max-time 20 https://moodlealberto.alwaysdata.net/
-          curl -fsS --max-time 15 --retry 4 --retry-delay 10 --retry-all-errors https://moodlealberto.alwaysdata.net/healthz
+          for attempt in {1..5}; do
+            if status=$(curl --proto '=https' --fail --silent --show-error --max-time 12 \
+              https://moodlealberto.alwaysdata.net/healthz | \
+              jq -er 'select(.healthy == true and (.status == "active" or .status == "paused")) | .status'); then
+              echo "Monitor: $status"
+              exit 0
+            fi
+
+            echo "Comprobación $attempt/5 sin respuesta saludable."
+            if (( attempt < 5 )); then
+              sleep 15
+            fi
+          done
+
+          echo "::error::El monitor de Moodle sigue sin responder como activo o pausado tras cinco comprobaciones. Revisa el sitio y los logs en alwaysdata."
+          exit 1
