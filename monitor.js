@@ -7,6 +7,9 @@ const http = require('node:http');
 const net = require('node:net');
 const { setTimeout: delay } = require('node:timers/promises');
 const TZ = 'America/Guayaquil';
+const MAX_MOODLE_PAGES = 20;
+const CALENDAR_PAGE_SIZE = 50;
+const NOTIFICATION_PAGE_SIZE = 30;
 const REMINDERS = [
   { key: '3h', ms: 3 * 3600e3, label: 'Vence en menos de 3 horas' },
   { key: '24h', ms: 24 * 3600e3, label: 'Vence en menos de 24 horas' },
@@ -79,17 +82,21 @@ function readConfig(env = process.env) {
   const chat = String(env.TELEGRAM_CHAT_ID || '').trim();
   if (!/^\d+:[A-Za-z0-9_-]+$/.test(token)) throw new Error('Falta TELEGRAM_BOT_TOKEN o su formato es inválido.');
   if (!/^-?\d+$/.test(chat)) throw new Error('TELEGRAM_CHAT_ID debe ser un número de chat.');
+  const commandUsers = String(env.TELEGRAM_COMMAND_USER_IDS || '').split(',').map(id => id.trim()).filter(Boolean);
+  if (commandUsers.some(id => !/^[1-9]\d*$/.test(id))) {
+    throw new Error('TELEGRAM_COMMAND_USER_IDS debe contener IDs de usuario positivos separados por comas.');
+  }
   const moodleToken = env.MOODLE_TOKEN === undefined ? null : parseToken(env.MOODLE_TOKEN);
   if (!moodleToken && (!env.MOODLE_USER || !env.MOODLE_PASS)) throw new Error('Falta MOODLE_TOKEN (o MOODLE_USER y MOODLE_PASS).');
   const stateFile = env.STATE_FILE || path.join(__dirname, 'data', 'state.json');
   if (!path.isAbsolute(stateFile)) throw new Error('STATE_FILE debe ser una ruta absoluta.');
-  const checkMin = numberSetting(env, 'CHECK_MIN', 55, 1, 1440);
+  const checkMin = numberSetting(env, 'CHECK_MIN', 5, 1, 1440);
   const digestHour = numberSetting(env, 'DIGEST_HOUR', 7, 0, 23);
   const port = env.PORT === undefined ? null : numberSetting(env, 'PORT', 0, 1, 65535);
   if (!Number.isInteger(digestHour) || (port !== null && !Number.isInteger(port))) throw new Error('DIGEST_HOUR y PORT deben ser enteros.');
   return { moodleUrl: url.href.replace(/\/$/, ''), moodleToken, moodleUser: env.MOODLE_USER,
-    moodlePass: env.MOODLE_PASS, token, chat, stateFile, checkMin, digestHour, port,
-    ip: env.IP || env.HOST || '0.0.0.0', requestMs: 30000, pollMs: 65000, retryMs: 600000 };
+    moodlePass: env.MOODLE_PASS, token, chat, commandUsers, stateFile, checkMin, digestHour, port,
+    ip: env.IP || env.HOST || '0.0.0.0', requestMs: 30000, pollMs: 65000, retryMs: Math.min(checkMin, 10) * 60000 };
 }
 function initialState() {
   return { initialized: false, events: {}, modules: {}, notifs: [], lastDigest: '', lastErrorDay: '',
@@ -202,7 +209,7 @@ function responder(texto, ctx, moodleUrl) {
   if (!cmd.startsWith('/')) { cmd = '/materia'; arg = t; }
 
   const now = Date.now() / 1000;
-  const finDia = Date.parse(`${todayStr()}T23:59:59-05:00`) / 1000; // Ecuador: UTC-5 sin horario de verano
+  const inicioDia = Date.parse(`${todayStr()}T00:00:00-05:00`) / 1000; // Ecuador: UTC-5 sin horario de verano
   const pend = ctx.events.filter((e) => e.ts >= now || e.actionable).sort((a, b) => a.ts - b.ts);
   const deCurso = (c) => pend.filter((e) => e.courseid === c.id || (!e.courseid && e.course === c.fullname));
   const cursos = () => ctx.courses.map((c) => `• ${esc(c.fullname)} (${deCurso(c).length})`).join('\n');
@@ -210,8 +217,8 @@ function responder(texto, ctx, moodleUrl) {
   switch (cmd) {
     case '/start': case '/ayuda': case '/help': return AYUDA;
     case '/pendientes': return lista('📋 <b>Pendientes</b>', pend);
-    case '/hoy': return lista('📅 <b>Vence hoy</b>', pend.filter((e) => e.ts <= finDia), 'Nada vence hoy. 🎉');
-    case '/semana': return lista('🗓 <b>Próximos 7 días</b>', pend.filter((e) => e.ts <= now + 7 * 86400), 'Nada vence esta semana. 🎉');
+    case '/hoy': return lista('📅 <b>Vence hoy</b>', pend.filter((e) => e.ts >= inicioDia && e.ts < inicioDia + 86400), 'Nada vence hoy. 🎉');
+    case '/semana': return lista('🗓 <b>Próximos 7 días</b>', pend.filter((e) => e.ts >= now && e.ts <= now + 7 * 86400), 'Nada vence esta semana. 🎉');
     case '/cursos': return `📚 <b>Tus materias</b> (pendientes)\n${cursos()}`;
     case '/materia': {
       if (!arg) return `Escribe el nombre, por ejemplo: /materia calculo\n\n📚 <b>Tus materias</b>\n${cursos()}`;
@@ -288,10 +295,22 @@ class Monitor {
   }
   async events(token, signal) {
     const now = Math.floor(Date.now()/1000), map = new Map();
-    const a = await this.ws(token, 'core_calendar_get_action_events_by_timesort', { timesortfrom: now - 7*86400, limitnum: 50, limittononsuspendedevents: 1 }, signal);
-    if (!Array.isArray(a.events)) throw new Error('Calendario de actividades: respuesta inválida.');
-    if (a.events.length >= 50) throw new Error('Calendario incompleto: se alcanzó el límite de 50 actividades.');
-    for (const e of a.events) map.set(String(e.id), { ...e, _action: true });
+    let aftereventid;
+    for (let page = 0; page < MAX_MOODLE_PAGES; page++) {
+      const result = await this.ws(token, 'core_calendar_get_action_events_by_timesort', {
+        timesortfrom: now - 7*86400, aftereventid, limitnum: CALENDAR_PAGE_SIZE, limittononsuspendedevents: 1,
+      }, signal);
+      if (!Array.isArray(result?.events)) throw new Error('Calendario de actividades: respuesta inválida.');
+      for (const e of result.events) {
+        if (!Number.isSafeInteger(e?.id) || e.id < 1 || map.has(String(e.id))) {
+          throw new Error('Calendario incompleto: la paginación devolvió una actividad inválida o repetida.');
+        }
+        map.set(String(e.id), { ...e, _action: true });
+      }
+      if (result.events.length < CALENDAR_PAGE_SIZE) break;
+      if (page === MAX_MOODLE_PAGES - 1) throw new Error('Calendario incompleto: se alcanzó el límite de páginas.');
+      aftereventid = result.events.at(-1).id;
+    }
     const u = await this.ws(token, 'core_calendar_get_calendar_upcoming_view', {}, signal);
     if (!Array.isArray(u.events)) throw new Error('Calendario próximo: respuesta inválida.');
     for (const e of u.events) if (!e.modulename && !map.has(String(e.id))) map.set(String(e.id), e);
@@ -371,10 +390,51 @@ class Monitor {
     for (const update of updates) {
       if (update.update_id < this.state.tgOffset) continue;
       const m=update.message;
-      if (m?.text && String(m.chat.id)===this.config.chat && Date.now()/1000-m.date<6*3600) await this.handleCommand(m.text);
+      if (m?.text && String(m.chat?.id) === this.config.chat && Date.now()/1000 - m.date < 6*3600) {
+        const users = this.config.commandUsers;
+        const isAuthorized = users.length
+          ? !m.sender_chat && users.includes(String(m.from?.id))
+          : !this.config.chat.startsWith('-');
+        if (isAuthorized) await this.handleCommand(m.text);
+      }
       // Confirmar únicamente tras procesar y responder; se conserva al reiniciar.
       this.persist(s=>{s.tgOffset=update.update_id+1;});
     }
+  }
+  async notifications(token, userid, knownIds, first, signal) {
+    const known = new Set(knownIds), fresh = new Map();
+    let checkpointTime;
+    for (let page = 0; page < MAX_MOODLE_PAGES; page++) {
+      const result = await this.ws(token, 'message_popup_get_popup_notifications', {
+        useridto: userid, newestfirst: 1, limit: NOTIFICATION_PAGE_SIZE, offset: page * NOTIFICATION_PAGE_SIZE,
+      }, signal);
+      if (!Array.isArray(result?.notifications)) throw new Error('Notificaciones: respuesta inválida.');
+      let madeProgress = false, passedCheckpoint = false;
+      for (const item of result.notifications) {
+        if (!Number.isSafeInteger(item?.id) || item.id < 1) throw new Error('Notificaciones: identificador inválido.');
+        if (checkpointTime !== undefined && (!Number.isSafeInteger(item.timecreated) || item.timecreated < checkpointTime)) {
+          passedCheckpoint = true;
+          break;
+        }
+        const id = String(item.id);
+        if (known.has(id)) {
+          if (!Number.isSafeInteger(item.timecreated)) { passedCheckpoint = true; break; }
+          if (checkpointTime === undefined) { checkpointTime = item.timecreated; madeProgress = true; }
+        } else if (!fresh.has(id)) {
+          fresh.set(id, item);
+          madeProgress = true;
+        }
+      }
+      if (first || passedCheckpoint || result.notifications.length < NOTIFICATION_PAGE_SIZE) {
+        const ids = [...fresh.keys(), ...knownIds].slice(0, 300);
+        const messages = first ? [] : [...fresh.values()].reverse().map(item =>
+          `🔔 <b>${esc(item.subject)}</b>\n${esc(short(item.smallmessage||item.fullmessage,300))}` +
+          (item.contexturl ? `\n<a href="${esc(item.contexturl)}">Ver en Moodle</a>` : ''));
+        return {ids, messages};
+      }
+      if (!madeProgress && checkpointTime === undefined) throw new Error('Notificaciones incompletas: la paginación no avanzó.');
+    }
+    throw new Error('Notificaciones incompletas: se alcanzó el límite de páginas.');
   }
   async collectReview(signal) {
     const draft=structuredClone(this.state), first=!draft.initialized;
@@ -396,6 +456,17 @@ class Monitor {
     let sentEarly = 0;
     if (!first && notices.length) {
       sentEarly += this.queueDetected(signal, state=>{ state.events=draft.events; }, notices.splice(0));
+    }
+    let notificationsOk = true;
+    try {
+      const {ids, messages} = await this.notifications(token, info.userid, draft.notifs, first, signal);
+      draft.notifs = ids;
+      if (messages.length) sentEarly += this.queueDetected(signal, state=>{ state.notifs=ids; }, messages);
+    } catch(err) {
+      if (signal.aborted) throw err;
+      notificationsOk = false;
+      warnings.push('notificaciones');
+      this.logger.warn(this.errorText(err));
     }
     const courses=await this.ws(token,'core_enrol_get_users_courses',{userid:info.userid},signal);
     if (!Array.isArray(courses)) throw new Error('Cursos: respuesta inválida.');
@@ -420,15 +491,6 @@ class Monitor {
         }
       }
     }
-    let notificationsOk=true;
-    try {
-      const n=await this.ws(token,'message_popup_get_popup_notifications',{useridto:info.userid,newestfirst:1,limit:30,offset:0},signal);
-      if(!Array.isArray(n.notifications)) throw new Error('Notificaciones: respuesta inválida.');
-      const seen=new Set(draft.notifs), fresh=n.notifications.filter(x=>!seen.has(String(x.id))).reverse();
-      if(!first) for(const x of fresh) notices.push(`🔔 <b>${esc(x.subject)}</b>\n${esc(short(x.smallmessage||x.fullmessage,300))}`+
-        (x.contexturl?`\n<a href="${esc(x.contexturl)}">Ver en Moodle</a>`:''));
-      draft.notifs=[...new Set([...n.notifications.map(x=>String(x.id)),...draft.notifs])].slice(0,300);
-    } catch(err) { if(signal.aborted) throw err; notificationsOk=false; warnings.push('notificaciones'); this.logger.warn(this.errorText(err)); }
     if(first || (hourNow()>=this.config.digestHour && draft.lastDigest!==todayStr())) {
       draft.lastDigest=todayStr();
       notices.unshift((first?`✅ <b>Monitor de Moodle activado</b> para ${esc(info.fullname)}\n\n`:'')+digest(events));
@@ -456,7 +518,7 @@ class Monitor {
       const message=this.errorText(err); this.logger.error(message);
       this.persist(s=>{
         s.lastResult='failed'; s.lastAttempt=Date.now(); s.components={calendar:false,courses:false,materials:false,notifications:false};
-        if(s.lastErrorDay!==todayStr()) {s.lastErrorDay=todayStr();s.outbox.push({id:crypto.randomUUID(),next:0,text:`⚠️ No pude completar la revisión de Moodle: ${esc(message)}\nNo significa que no tengas pendientes. Reintentaré en 10 minutos.`});}
+        if(s.lastErrorDay!==todayStr()) {s.lastErrorDay=todayStr();s.outbox.push({id:crypto.randomUUID(),next:0,text:`⚠️ No pude completar la revisión de Moodle: ${esc(message)}\nNo significa que no tengas pendientes. Reintento previsto en ${this.config.retryMs / 60000} min.`});}
       });
       return false;
     } finally { this.reviewing=false; }

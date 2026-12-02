@@ -47,6 +47,10 @@ test('rechaza configuración peligrosa y valida token final sin divulgarlo',()=>
   assert.throws(()=>readConfig({...base,STATE_FILE:'relative.json'}),/absoluta/);
   assert.throws(()=>readConfig({...base,MOODLE_URL:'http://example.com'}),/HTTPS/);
   assert.throws(()=>readConfig({...base,TELEGRAM_CHAT_ID:'@someone'}),/número/);
+  assert.throws(()=>readConfig({...base,TELEGRAM_COMMAND_USER_IDS:'123,-8'}),/positivos/);
+  assert.deepEqual(readConfig({...base,TELEGRAM_COMMAND_USER_IDS:'123, 456'}).commandUsers,['123','456']);
+  assert.equal(readConfig(base).checkMin,5);
+  assert.equal(readConfig({...base,CHECK_MIN:'55'}).checkMin,55);
   assert.equal(readConfig({...base,DIGEST_HOUR:'0'}).digestHour,0);
   assert.equal(parseToken('moodlemobile://token='+Buffer.from('site:::'+'a'.repeat(32)+':::private').toString('base64')),'a'.repeat(32));
 });
@@ -59,8 +63,20 @@ test('las dos APIs de calendario fallidas nunca producen resumen vacío ni lastC
   assert(h.monitor.state.outbox.every(m=>!m.text.includes('No tienes actividades pendientes')));
   assert(h.monitor.state.outbox.some(m=>m.text.includes('No significa que no tengas pendientes')));
 });
-test('no presenta como completo un calendario truncado por el límite de 50',async()=>{
-  const h=harness({moodle:async fn=>fn==='core_calendar_get_action_events_by_timesort'?{events:Array.from({length:50},(_,id)=>({id}))}:undefined});
+test('avanza el calendario por el último ID y conserva todas las actividades',async()=>{
+  const ts=Math.floor(Date.now()/1000)+5*86400;
+  const h=harness({moodle:async(fn,body)=>{
+    if(fn!=='core_calendar_get_action_events_by_timesort')return;
+    if(body.aftereventid==='50')return {events:[{id:51,name:'Última',timesort:ts}]};
+    assert.equal(body.aftereventid,undefined);
+    return {events:Array.from({length:50},(_,i)=>({id:i+1,timesort:ts}))};
+  }});
+  assert.equal(await h.monitor.review(),true);
+  assert.equal(Object.keys(h.monitor.state.events).length,51);
+  assert(h.monitor.state.events['51'].sent.includes('new'));
+});
+test('no presenta como completo un calendario que repite la página',async()=>{
+  const h=harness({moodle:async fn=>fn==='core_calendar_get_action_events_by_timesort'?{events:Array.from({length:50},(_,i)=>({id:i+1}))}:undefined});
   assert.equal(await h.monitor.review(),false);assert.equal(h.monitor.state.lastCheck,0);
 });
 test('fallo de material o notificaciones queda como revisión parcial y conserva último éxito',async()=>{
@@ -106,6 +122,39 @@ test('pausa y cursor sobreviven reinicio; /reanudar fuerza una revisión',async(
 test('un chat ajeno no puede pausar, reanudar ni consultar datos',async()=>{
   const h=harness();await h.monitor.processUpdates([update('/pausar',1,456),update('/pendientes',2,456)]);
   assert.equal(h.monitor.state.paused,false);assert.equal(h.calls.length,0);assert.equal(h.monitor.state.tgOffset,3);
+});
+test('en un grupo solo los usuarios autorizados pueden dar comandos',async()=>{
+  const from=(id,sender,anonymous=false)=>{
+    const item=update('/pausar',id,-123);
+    item.message.from={id:sender};
+    if(anonymous)item.message.sender_chat={id:-123};
+    return item;
+  };
+  const g=harness({config:{chat:'-123'}});
+  await g.monitor.processUpdates([from(1,12)]);
+  assert.equal(g.monitor.state.paused,false);
+  const h=harness({config:{chat:'-123',commandUsers:['12']}});
+  await h.monitor.processUpdates([from(1,34),from(2,12,true)]);
+  assert.equal(h.monitor.state.paused,false);
+  await h.monitor.processUpdates([from(3,12)]);
+  assert.equal(h.monitor.state.paused,true);
+  assert.equal(h.monitor.state.tgOffset,4);
+});
+test('/hoy usa la fecha local y /semana solo incluye vencimientos futuros',async()=>{
+  const h=harness();
+  const date=new Date().toLocaleDateString('en-CA',{timeZone:'America/Guayaquil'});
+  const midnight=Date.parse(`${date}T00:00:00-05:00`)/1000;
+  h.monitor.context=async()=>({courses:[],events:[
+    {name:'Actividad de ayer',ts:midnight-1,actionable:true},
+    {name:'Actividad de hoy',ts:midnight,actionable:true},
+    {name:'Actividad de mañana',ts:midnight+86400},
+  ]});
+  await h.monitor.handleCommand('/hoy');
+  assert.match(h.sent.at(-1),/Actividad de hoy/);
+  assert.doesNotMatch(h.sent.at(-1),/Actividad de ayer|Actividad de mañana/);
+  await h.monitor.handleCommand('/semana');
+  assert.match(h.sent.at(-1),/Actividad de mañana/);
+  assert.doesNotMatch(h.sent.at(-1),/Actividad de ayer/);
 });
 test('no confirma comando si Telegram no aceptó la respuesta',async()=>{
   let fail=true;const h=harness({telegram:async method=>method==='sendMessage'&&fail?{ok:false,error_code:503}:undefined});
@@ -255,7 +304,6 @@ test('avisa al detectar la actividad y el material durante una revisión incompl
         return [{modules: [{id: 9, name: 'Material nuevo', modname: 'resource'}]}];
       }
       if (fn === 'message_popup_get_popup_notifications') {
-        assert(h.sent.some(text => text.includes('Material nuevo')));
         throw new Error('Synthetic failure');
       }
     },
@@ -269,4 +317,37 @@ test('avisa al detectar la actividad y el material durante una revisión incompl
   assert.equal(await h.monitor.review(), false);
   assert.equal(h.sent.filter(text => text.includes('Nueva actividad')).length, 1);
   assert.equal(h.sent.filter(text => text.includes('Material nuevo')).length, 1);
+});
+
+test('recupera más de una página de notificaciones y las entrega antes de consultar cursos',async()=>{
+  const h=harness({state:{initialized:true,notifs:['5']},moodle:async(fn,body)=>{
+    if(fn==='core_enrol_get_users_courses'){
+      assert(h.sent.some(text=>text.includes('Aviso 6')));
+      return [];
+    }
+    if(fn==='message_popup_get_popup_notifications'){
+      const ids=body.offset==='0'?Array.from({length:30},(_,i)=>36-i):[6,5,4];
+      return {notifications:ids.map(id=>({id,subject:`Aviso ${id}`}))};
+    }
+  }});
+  assert.equal(await h.monitor.review(),true);
+  await h.monitor.drainOutbox();
+  assert.deepEqual(h.calls.filter(c=>c.method==='message_popup_get_popup_notifications').map(c=>c.body.offset),['0','30']);
+  assert.equal(h.sent.filter(text=>text.includes('🔔')).length,31);
+  assert.equal(h.monitor.state.notifs[0],'36');
+  assert(h.monitor.state.notifs.includes('6'));
+});
+
+test('recupera notificaciones nuevas con la misma hora que una ya registrada',async()=>{
+  const h=harness({state:{initialized:true,notifs:['5']},moodle:async fn=>{
+    if(fn==='message_popup_get_popup_notifications')return {notifications:[
+      {id:5,subject:'Ya registrado',timecreated:100},
+      {id:6,subject:'Mismo segundo',timecreated:100},
+      {id:4,subject:'Aviso antiguo',timecreated:99},
+    ]};
+  }});
+  assert.equal(await h.monitor.review(),true);
+  await h.monitor.drainOutbox();
+  assert.equal(h.sent.filter(text=>text.includes('🔔')).length,1);
+  assert(h.sent.some(text=>text.includes('Mismo segundo')));
 });

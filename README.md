@@ -1,10 +1,10 @@
 # Monitor de Moodle UCSG → Telegram
 
-Consulta cursos, actividades pendientes, material y notificaciones de Moodle. Envía avisos y recordatorios de vencimiento a 72, 24 y 3 horas, además de un resumen diario desde las 07:00 de Ecuador. La revisión automática predeterminada es cada 55 minutos. Requiere **Node 22 o superior**, sin dependencias externas.
+Consulta cursos, actividades pendientes, material y notificaciones de Moodle. Envía avisos y recordatorios de vencimiento a 72, 24 y 3 horas, además de un resumen diario desde las 07:00 de Ecuador. La revisión automática predeterminada es cada 5 minutos. Un aviso puede empezar a enviarse durante la revisión que lo detecta. La actividad debe estar disponible en la API de Moodle para que el monitor la detecte. Requiere **Node 22 o superior**, sin dependencias externas.
 
 ## Comandos de Telegram
 
-Solo se atienden mensajes del chat configurado en `TELEGRAM_CHAT_ID`.
+Solo se atienden mensajes del chat configurado en `TELEGRAM_CHAT_ID`. En grupos se requiere además autorizar a cada operador mediante `TELEGRAM_COMMAND_USER_IDS`. Si la lista está vacía en un grupo, el monitor sigue enviando avisos y omite los comandos.
 
 | Comando | Acción |
 |---|---|
@@ -27,9 +27,10 @@ El sitio Node.js es `https://moodlealberto.alwaysdata.net`. Configurar **Web →
 | `MOODLE_TOKEN` | Token propio de Moodle Mobile, 32 caracteres hexadecimales; también acepta el enlace `moodlemobile://token=...` |
 | `TELEGRAM_BOT_TOKEN` | Token del bot creado con BotFather |
 | `TELEGRAM_CHAT_ID` | Identificador numérico de tu chat; enviar primero `/start` al bot |
+| `TELEGRAM_COMMAND_USER_IDS` | IDs de usuarios autorizados para enviar comandos, separados por comas. Requerido para recibir comandos en un grupo. En un chat privado se puede omitir |
 | `STATE_FILE` | Ruta absoluta persistente **fuera del checkout**; en esta instalación: `/home/moodlealberto/moodle-state.json` |
 | `MOODLE_URL` | `https://www217.ucsg.edu.ec` por defecto; siempre HTTPS |
-| `CHECK_MIN` | Minutos entre revisiones completas: 55 por defecto, de 1 a 1440 |
+| `CHECK_MIN` | Minutos entre revisiones completas: 5 por defecto, de 1 a 1440. Si alwaysdata ya tiene un valor explícito, se conserva hasta que lo edites |
 | `DIGEST_HOUR` | Hora de Ecuador para el resumen: 7 por defecto, entero de 0 a 23 |
 | `IP` / `HOST`, `PORT` | Dirección y puerto asignados por alwaysdata; no sustituirlos por valores arbitrarios |
 
@@ -53,18 +54,19 @@ Usar *Idle time* = 0 para evitar la suspensión por inactividad. Esto no garanti
 
 - `/` muestra el proceso disponible y su estado: `starting`, `active`, `degraded` o `paused`.
 - `/healthz` devuelve JSON sin datos académicos ni credenciales. Responde **503** si Telegram no está operativo, la revisión está incompleta/obsoleta o quedan envíos pendientes. Una pausa solicitada y con Telegram disponible responde 200 con `status: "paused"`; no requiere consultar Moodle.
-- `lastCheck` solo avanza tras una revisión completa. Los fallos de calendario nunca se convierten en «no hay pendientes». Si falla un curso o las notificaciones, el resultado es parcial y se informa; se reintenta en 10 minutos.
+- `lastCheck` solo avanza tras una revisión completa. Los fallos de calendario nunca se convierten en «no hay pendientes». Si falla un curso o las notificaciones, el resultado es parcial y se informa. El reintento usa el menor valor entre `CHECK_MIN` y 10 minutos.
 - Cada petición tiene un plazo: 30 segundos para consultas y envíos, 65 segundos para long polling. Telegram se escucha de forma independiente de las revisiones.
 - El estado se escribe mediante archivo temporal, sincronización y renombrado; se mantiene una copia `.bak`, ambos privados. Si el principal se corrompe se recupera la copia; si ninguna es válida se detiene para proteger el historial. Un fallo al guardar también detiene al proceso.
 - Los avisos se guardan en una cola antes de enviarlos y se recuperan tras un reinicio. El cursor de comandos se conserva después de responder. Existe una pequeña ventana inevitable de repetición si Telegram acepta un envío y el proceso cae antes de guardar la confirmación; no se promete entrega exactamente una vez.
 - Los bloqueos locales del sistema impiden otra instancia con el mismo bot o archivo de estado en el mismo servidor. Usan puertos de loopback derivados de una huella, sin aceptar datos. Una colisión con otro servicio detiene el arranque por seguridad. No coordinan servidores distintos: mantener un único despliegue activo.
 - Si Telegram tiene un webhook, el proceso no inicia otro receptor ni lo elimina automáticamente. Un webhook y `getUpdates` son métodos excluyentes.
-- Para evitar afirmar que se consultaron todas las actividades cuando Moodle devuelve el límite de 50, esa respuesta se trata como incompleta. El calendario no incluye todas las tareas antiguas ni sustituye revisar directamente Moodle.
+- El calendario se consulta por páginas de 50 actividades. Las notificaciones se consultan por páginas de 30 hasta alcanzar el historial guardado. Una página que se repite o un límite de 20 páginas alcanzado sin terminar deja la revisión incompleta. El calendario tiene una ventana acotada y conviene contrastar los pendientes con Moodle.
 
 ## Workflows
 
 - `moodle.yml` **solo valida sintaxis y ejecuta pruebas simuladas**. No recibe secretos, no consulta Moodle/Telegram, no escribe estado y no ejecuta el bot de producción. Puede correrse con el sitio activo.
-- `despertar.yml` comprueba `/healthz` cada 5 minutos. Acepta un estado saludable `active` o `paused` y realiza hasta cinco intentos separados por 15 segundos. Si todos fallan, la ejecución de GitHub Actions queda en rojo. Para recibir avisos, activa las notificaciones de Actions para ejecuciones fallidas. GitHub puede retrasar u omitir ejecuciones programadas.
+- `despertar.yml` solicita una comprobación de `/healthz` cada 5 minutos o manualmente. Acepta HTTP 200 y un estado saludable `active` o `paused`. Hace hasta cinco intentos separados por 15 segundos y registra datos de estado sin valores de credenciales ni contenido académico. Un fallo queda visible en GitHub Actions.
+- Para operación 24/7, ejecuta un solo proceso supervisado en un plan compatible y configura un monitor externo de `/healthz` que avise también ante falta de comprobaciones. Verifica que llegue una alerta durante una ventana controlada de prueba. GitHub Actions puede retrasar u omitir ejecuciones del cron.
 
 ## Pruebas seguras
 
